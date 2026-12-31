@@ -1,0 +1,81 @@
+name: starshot preflight
+
+# Diagnostic: restore STARSHOT_SESSION on a runner, print where the
+# site lands (logged-in task page vs Apple login), exit. No tasks are
+# touched. Use after rotating the session secret:
+#   gh workflow run preflight.yml -R <owner>/<repo>
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+      - name: Write config and session
+        env:
+          STARSHOT_CONFIG: ${{ secrets.STARSHOT_CONFIG }}
+          STARSHOT_SESSION: ${{ secrets.STARSHOT_SESSION }}
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+          cfg = json.loads(os.environ["STARSHOT_CONFIG"])
+          cfg.update({
+              "use_cdp": False,
+              "headless": True,
+              "browser_profile_dir": "profile",
+              "executable_path": None,
+              "session_file": "session.json",
+          })
+          pathlib.Path("config.json").write_text(json.dumps(cfg, indent=2))
+          pathlib.Path("session.json").write_text(os.environ["STARSHOT_SESSION"])
+          print("session bytes:", len(os.environ["STARSHOT_SESSION"]))
+          PY
+      - name: Probe (restore session, report landing page)
+        run: |
+          python - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, os.getcwd())
+          from playwright.sync_api import sync_playwright
+          from starshot.session import apply
+
+          cfg = json.load(open("config.json", encoding="utf-8"))
+          site = cfg.get("site_url")
+          with sync_playwright() as pw:
+              browser = pw.chromium.launch(headless=True)
+              ctx = browser.new_context(viewport={"width": 1400, "height": 900})
+              page = ctx.new_page()
+              apply(ctx, page, "session.json", site)
+              page.wait_for_timeout(12000)
+              from urllib.parse import urlsplit
+              u = urlsplit(page.url)
+              print("FINAL_URL:", u.scheme, u.netloc, u.path)
+              print("TITLE:", (page.title() or "")[:120])
+              try:
+                  text = page.inner_text("body")[:500].replace("\n", " | ")
+              except Exception as e:
+                  text = f"<no body: {e}>"
+              print("BODY:", text)
+              verdict = "LOGGED-IN" if "idmsac" not in page.url and "auth" not in u.netloc else "LOGIN-PAGE"
+              print("VERDICT:", verdict)
+              browser.close()
+          PY
+      - name: Upload probe screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preflight-shot
+          path: "*.png"
+          if-no-files-found: ignore
