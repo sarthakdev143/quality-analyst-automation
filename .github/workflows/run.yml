@@ -1,10 +1,15 @@
 name: starshot run
 
-# Continuous-ish: schedule fires every 6h; each run caps at 350 min
-# (under the 6h job limit). Session is restored from secrets; the page's
-# own keycloak refresh (10s interval) + task polling keep it alive while
-# the job runs. If a run fails (e.g. session expired), an issue is filed
-# so the owner can re-export the session and update the secret.
+# Auto-wake schedule (IST = UTC+5:30):
+#   09:55 IST Mon-Fri  -> wakes just before the 10:00 task drop, waits out
+#                         the empty queue, then processes the full day's
+#                         tasks, refilling as new ones arrive.
+#   16:25 IST Mon-Fri  -> afternoon sweep for anything that landed late.
+# Each run caps at 350 min (under the 6h job limit). Session is restored
+# from secrets; the page's own keycloak refresh + task polling keep it
+# alive while the job runs. A run summary is posted as a GitHub issue
+# (replacing the issue on repeat failures), and per-task logs are kept
+# as artifacts.
 #
 # Before a run, on the machine where you're logged in:
 #   python -m starshot.session --out session.json
@@ -19,7 +24,10 @@ on:
         required: false
         default: ""
   schedule:
-    - cron: "23 */6 * * *"
+    # 09:55 IST weekdays (task drop is ~10:00; the run waits for it)
+    - cron: "25 4 * * 1-5"
+    # 16:25 IST weekdays (afternoon sweep)
+    - cron: "55 10 * * 1-5"
 
 concurrency:
   group: starshot
@@ -59,8 +67,10 @@ jobs:
               "executable_path": None,
               "session_file": "session.json",
               "max_tasks": 100000,
-              "queue_empty_wait_minutes": 600,
-              "queue_retry_seconds": [3, 6],
+              # wake at 09:55, tasks drop ~10:00; then keep polling for
+              # refill for the rest of the working day
+              "queue_empty_wait_minutes": 330,
+              "queue_retry_seconds": [90, 150],
               "reported_task_seconds": 120,
           })
           pathlib.Path("config.json").write_text(json.dumps(cfg, indent=2))
@@ -71,19 +81,39 @@ jobs:
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: python -m starshot.automate --live --pace turbo120 --reported-task-seconds 120 ${{ inputs.max_tasks && format('--max-tasks {0}', inputs.max_tasks) || '' }}
-      - name: Notify on failure (session may have died)
-        if: failure()
+      - name: Post run summary
+        if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh issue create \
-            --title "starshot run failed -- re-login may be needed" \
-            --body "Run ${{ github.run_id }} failed. If the session expired: log in locally, run 'python -m starshot.session --out session.json', then update the STARSHOT_SESSION secret (gh secret set STARSHOT_SESSION < session.json). Download the 'logs' artifact from the run for details." \
-            --label automation
+          SUMMARY=$(ls -t logs/summary_*.json 2>/dev/null | head -1 || true)
+          DECISIONS=$(ls -t logs/decisions.jsonl 2>/dev/null | head -1 || true)
+          if [ -n "$SUMMARY" ]; then
+            BODY=$(python3 -c "
+          import json,sys
+          s=json.load(open('$SUMMARY'))
+          print(f\"Run ${{ github.run_id }} (${{ github.event_name }})\")
+          print(f\"tasks={s.get('tasks')} submitted={s.get('submitted')} skipped_low_conf={s.get('skipped_low_conf')} failed={s.get('failed')}\")
+          print(f\"avg_seconds={s.get('avg_seconds')} mode={s.get('mode')} ts={s.get('ts')}\")
+          print(f\"helpfulness={s.get('helpfulness')}\")
+          print(f\"ack={s.get('ack')} egregious={s.get('egregious')}\")
+          " 2>/dev/null || echo "summary parse failed")
+            TITLE="starshot daily summary ${{ github.run_id }}: $(python3 -c "import json; s=json.load(open('$SUMMARY')); print(f\"{s.get('submitted')}/{s.get('tasks')} submitted, {s.get('failed')} failed\")" 2>/dev/null || echo done)"
+          elif [ -n "$DECISIONS" ]; then
+            N=$(wc -l < "$DECISIONS" || echo 0)
+            SUB=$(grep -c '"submitted": true' "$DECISIONS" || true)
+            BODY="Run ${{ github.run_id }} (${{ github.event_name }}): $N decision(s) logged, $SUB submitted. No summary file (run may have been cut short)."
+            TITLE="starshot daily summary ${{ github.run_id }}: $SUB submitted (no summary file)"
+          else
+            BODY="Run ${{ github.run_id }} (${{ github.event_name }}) produced no decisions log. Check the run page."
+            TITLE="starshot daily summary ${{ github.run_id }}: no tasks logged"
+          fi
+          gh issue create --title "$TITLE" --body "$BODY" --label automation || true
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: logs
+          name: logs-${{ github.run_id }}
           path: logs/
           if-no-files-found: ignore
+          retention-days: 30
